@@ -498,10 +498,10 @@ Para aprobar: abre la ejecución en *Actions*, lee la salida del job `plan` y pu
 
 | | Opción | Red privada | Dónde se aprueba | Paso manual por cuenta | USD al mes por cuenta* | Encaja si… |
 |---|---|:--:|---|---|--:|---|
-| **A** | Runner de GitHub | no | GitHub | ninguno | 0–3 | el stack solo usa APIs de AWS |
-| **B** | **GitHub lanza CodeBuild** (recomendada) | sí | GitHub | ninguno | 5–8 | quieres que todo lo cree Terraform |
-| **C** | CodeBuild como runner de GitHub | sí | GitHub | autorizar la conexión | 5 | repo privado y workflows que usan *actions* |
-| **D** | CodePipeline + CodeBuild | sí | **AWS** | autorizar la conexión | 6 | GitHub no puede exigir aprobador |
+| **A** | Runner de GitHub [link](https://github.com/VanGoMu/terraform-github-runner) | no | GitHub | ninguno | 0–3 | el stack solo usa APIs de AWS |
+| **B** | **GitHub lanza CodeBuild** (recomendada) [link](https://github.com/VanGoMu/terraform-codebuild-wf-dispatch) | sí | GitHub | ninguno | 5–8 | quieres que todo lo cree Terraform |
+| **C** | CodeBuild como runner de GitHub [link](https://github.com/VanGoMu/terraform-codebuild-runner-deploy) | sí | GitHub | autorizar la conexión | 5 | repo privado y workflows que usan *actions* |
+| **D** | CodePipeline + CodeBuild [link](https://github.com/VanGoMu/terraform-codepipeline-codebuild) | sí | **AWS** | autorizar la conexión | 6 | GitHub no puede exigir aprobador |
 | **E** | EC2 con el runner | sí | GitHub | registrar el runner | 18 | VPC compartida, o jobs largos y muy frecuentes |
 
 \* 100 ejecuciones de 5 minutos; cálculo en el [apartado 5](#5-costes).
