@@ -1,0 +1,73 @@
+name: terraform-private
+
+on:
+  workflow_call:
+    inputs:
+      stack: {type: string, required: true}
+      env: {type: string, required: true}
+      account: {type: string, required: true}
+
+env:
+  AWS_REGION: __REGION__
+  BUCKET: tfstate-${{ inputs.account }}-__REGION__
+  STACK: ${{ inputs.stack }}
+  TF_ENV: ${{ inputs.env }}
+  RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      key: ${{ steps.save.outputs.key }}
+      sha256: ${{ steps.save.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ inputs.account }}:role/terraform-plan
+          aws-region: ${{ env.AWS_REGION }}
+      - run: git archive --format=zip -o source.zip HEAD && aws s3 cp source.zip "s3://$BUCKET/runs/plan/$RUN.zip"
+      - id: build
+        uses: aws-actions/aws-codebuild-run-build@7e46c3fa1c1f217e26a73712796b1f78938b534b # v1.0.19
+        with:
+          project-name: terraform-plan
+          source-type-override: S3
+          source-location-override: ${{ env.BUCKET }}/runs/plan/${{ env.RUN }}.zip
+          env-vars-for-codebuild: STACK, TF_ENV
+      # CodeBuild ha dejado en S3 un zip con el codigo y el plan. Anota cual es, y su huella.
+      - id: save
+        if: github.event_name != 'pull_request'
+        env:
+          BUILD_ID: ${{ steps.build.outputs.aws-build-id }}
+        run: |
+          location=$(aws codebuild batch-get-builds --ids "$BUILD_ID" \
+            --query 'builds[0].artifacts.location' --output text)
+          key=${location#arn:aws:s3:::"$BUCKET"/}
+          aws s3 cp "s3://$BUCKET/$key" plan.zip
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum plan.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  apply:
+    needs: plan
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.env }} # se detiene aqui hasta que alguien aprueba
+    steps:
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ inputs.account }}:role/terraform-apply
+          aws-region: ${{ env.AWS_REGION }}
+      # Comprueba la huella y lo copia donde un pull request no puede escribir.
+      - env:
+          KEY: ${{ needs.plan.outputs.key }}
+          SHA256: ${{ needs.plan.outputs.sha256 }}
+        run: |
+          aws s3 cp "s3://$BUCKET/$KEY" plan.zip
+          echo "$SHA256  plan.zip" | sha256sum --check
+          aws s3 cp plan.zip "s3://$BUCKET/runs/apply/$RUN.zip"
+      - uses: aws-actions/aws-codebuild-run-build@7e46c3fa1c1f217e26a73712796b1f78938b534b # v1.0.19
+        with:
+          project-name: terraform-apply
+          source-type-override: S3
+          source-location-override: ${{ env.BUCKET }}/runs/apply/${{ env.RUN }}.zip
+          env-vars-for-codebuild: STACK, TF_ENV

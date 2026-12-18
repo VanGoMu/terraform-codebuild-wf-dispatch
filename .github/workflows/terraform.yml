@@ -1,0 +1,64 @@
+name: terraform
+
+on:
+  workflow_call:
+    inputs:
+      stack: {type: string, required: true}
+      env: {type: string, required: true}
+      account: {type: string, required: true}
+      runner: {type: string, default: ubuntu-24.04}
+
+env:
+  AWS_REGION: __REGION__
+  BUCKET: tfstate-${{ inputs.account }}-__REGION__
+  STACK: ${{ inputs.stack }}
+
+jobs:
+  plan:
+    runs-on: ${{ inputs.runner }}
+    outputs:
+      key: ${{ steps.save.outputs.key }}
+      sha256: ${{ steps.save.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with: {terraform_version: 1.17.3, terraform_wrapper: false}
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ inputs.account }}:role/terraform-plan
+          aws-region: ${{ env.AWS_REGION }}
+      - run: terraform -chdir="$STACK" init -backend-config="$PWD/accounts/${{ inputs.env }}.s3.tfbackend"
+      - run: >-
+          terraform -chdir="$STACK" plan -input=false -lock-timeout=5m -out=tfplan
+          -var-file="$PWD/accounts/${{ inputs.env }}.tfvars"
+      # Guarda el plan que se va a aprobar, y su huella.
+      - id: save
+        if: github.event_name != 'pull_request'
+        run: |
+          key="runs/plan/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tfplan"
+          aws s3 cp "$STACK/tfplan" "s3://$BUCKET/$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$STACK/tfplan" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  apply:
+    needs: plan
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ inputs.runner }}
+    environment: ${{ inputs.env }} # se detiene aqui hasta que alguien aprueba
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with: {terraform_version: 1.17.3, terraform_wrapper: false}
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ inputs.account }}:role/terraform-apply
+          aws-region: ${{ env.AWS_REGION }}
+      - run: terraform -chdir="$STACK" init -backend-config="$PWD/accounts/${{ inputs.env }}.s3.tfbackend"
+      # Aplica ese mismo plan: si alguien lo ha cambiado, la huella no coincide y falla.
+      - env:
+          KEY: ${{ needs.plan.outputs.key }}
+          SHA256: ${{ needs.plan.outputs.sha256 }}
+        run: |
+          aws s3 cp "s3://$BUCKET/$KEY" "$STACK/tfplan"
+          echo "$SHA256  $STACK/tfplan" | sha256sum --check
+          terraform -chdir="$STACK" apply -input=false -lock-timeout=5m tfplan

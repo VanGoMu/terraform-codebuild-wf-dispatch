@@ -1,0 +1,148 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Lo minimo para que GitHub pueda lanzar Terraform en una cuenta.
+
+Parameters:
+  GitHubSubject: {Type: String, Description: 'Prefijo del claim sub, por ejemplo repo:ORG/REPO'}
+  EnvironmentName: {Type: String, Description: 'GitHub environment de la cuenta'}
+  ApplyPolicyArn: {Type: String, Default: 'arn:aws:iam::aws:policy/AdministratorAccess'}
+  CreateOidcProvider: {Type: String, AllowedValues: ['true', 'false'], Default: 'true'}
+
+Conditions:
+  NewOidcProvider: !Equals [!Ref CreateOidcProvider, 'true']
+
+Resources:
+  OidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: NewOidcProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  # --- State: privado, versionado y solo por TLS ---
+  StateBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub tfstate-${AWS::AccountId}-${AWS::Region}
+      VersioningConfiguration: {Status: Enabled}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      PublicAccessBlockConfiguration:
+        {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      LifecycleConfiguration:
+        Rules:
+          - Id: runs
+            Prefix: runs/
+            Status: Enabled
+            ExpirationInDays: 7
+            NoncurrentVersionExpiration: {NoncurrentDays: 1}
+
+  StateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StateBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt StateBucket.Arn
+              - !Sub ${StateBucket.Arn}/*
+            Condition: {Bool: {aws:SecureTransport: 'false'}}
+
+  # --- terraform-plan: solo lectura, para pull requests y para el plan previo al apply ---
+  PlanRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: terraform-plan
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/ReadOnlyAccess]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub:
+                  - !Sub ${GitHubSubject}:pull_request
+                  - !Sub ${GitHubSubject}:ref:refs/heads/main
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub arn:aws:codebuild:*:${AWS::AccountId}:project/terraform-plan
+      Policies:
+        - PolicyName: state-lock-and-build
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject]
+                Resource: !Sub ${StateBucket.Arn}/*.tflock
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${StateBucket.Arn}/runs/plan/*
+              # El resto solo hace falta en la opcion B: lanzar el build de plan
+              # y correr dentro de la VPC.
+              - Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:StopBuild]
+                Resource: !Sub arn:aws:codebuild:*:${AWS::AccountId}:project/terraform-plan
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:aws:logs:*:${AWS::AccountId}:log-group:/aws/codebuild/terraform-plan*
+              - Effect: Allow
+                Action: [ec2:CreateNetworkInterface, ec2:DeleteNetworkInterface]
+                Resource: '*'
+              - Effect: Allow
+                Action: ec2:CreateNetworkInterfacePermission
+                Resource: !Sub arn:aws:ec2:*:${AWS::AccountId}:network-interface/*
+                Condition: {StringEquals: {ec2:AuthorizedService: codebuild.amazonaws.com}}
+
+  # --- terraform-apply: solo desde main y con el environment aprobado ---
+  # Con la opcion D, borra la primera entrada de Statement: solo desplegara el pipeline.
+  ApplyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: terraform-apply
+      ManagedPolicyArns: [!Ref ApplyPolicyArn]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub ${GitHubSubject}:environment:${EnvironmentName}
+                token.actions.githubusercontent.com:ref: refs/heads/main
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub arn:aws:codebuild:*:${AWS::AccountId}:project/terraform-apply
+      Policies:
+        - PolicyName: protect-baseline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Deny
+                Action:
+                  - iam:AddClientID*
+                  - iam:Attach*
+                  - iam:Delete*
+                  - iam:Detach*
+                  - iam:Put*
+                  - iam:RemoveClientID*
+                  - iam:Update*
+                Resource:
+                  - !Sub arn:aws:iam::${AWS::AccountId}:role/terraform-*
+                  - !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com

@@ -1,0 +1,22 @@
+# Tu infraestructura. GitHub lanza CodeBuild, que ejecuta Terraform dentro de la VPC.
+name: app
+
+on:
+  pull_request:
+    paths: [stacks/app/**, accounts/**]
+  push:
+    branches: [main]
+    paths: [stacks/app/**, accounts/**]
+  workflow_dispatch: # para relanzarlo a mano; tambien pide aprobacion
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  app:
+    uses: ./.github/workflows/terraform-private.yml
+    with:
+      stack: stacks/app
+      env: dev
+      account: '__ACCOUNT_ID__'

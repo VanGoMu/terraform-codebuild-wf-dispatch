@@ -1,0 +1,22 @@
+# Crea los proyectos de CodeBuild. Corre en una maquina de GitHub: no necesita la VPC.
+name: platform
+
+on:
+  pull_request:
+    paths: [platform/runner/**, accounts/**]
+  push:
+    branches: [main]
+    paths: [platform/runner/**, accounts/**]
+  workflow_dispatch: # para relanzarlo a mano; tambien pide aprobacion
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  platform:
+    uses: ./.github/workflows/terraform.yml
+    with:
+      stack: platform/runner
+      env: dev
+      account: '__ACCOUNT_ID__'
