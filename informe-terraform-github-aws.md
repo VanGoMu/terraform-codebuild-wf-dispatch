@@ -12,6 +12,8 @@ para casos particulares. Cada una trae su configuración mínima.
 **GitHub lanza todos los despliegues. Los que necesitan red privada se ejecutan en un proyecto de CodeBuild
 dentro de la VPC de cada cuenta, y ese proyecto también lo crea Terraform.**
 
+- **Nada se aplica sin aprobación, en ninguna cuenta.** Cada despliegue calcula el plan, se detiene y, cuando alguien lo aprueba, aplica
+  exactamente ese plan ([apartado 3.4](#34-aprobación-obligatoria-en-cada-apply)).
 - **El pipeline deja de necesitar VPN.** El build nace dentro de la red de la cuenta.
 - **Lo que tiene que existir antes se reduce a tres piezas**: el proveedor OIDC de GitHub, dos roles y un
   bucket de state. Se crean una vez por cuenta. Todo lo demás lo crea Terraform.
@@ -21,7 +23,8 @@ dentro de la VPC de cada cuenta, y ese proyecto también lo crea Terraform.**
 
 ```mermaid
 graph TB
-  GH["GitHub Actions<br/>plan en el PR, apply en main"] -->|"OIDC, sin claves"| Q{"¿Necesita la red<br/>de la cuenta?"}
+  GH["GitHub Actions<br/>lanza el plan"] --> OK{"Aprobación<br/>de una persona"}
+  OK -->|"OIDC, sin claves"| Q{"¿Necesita la red<br/>de la cuenta?"}
   Q -->|"no"| A["A · Terraform en el<br/>runner de GitHub"]
   Q -->|"sí"| B["B · Terraform en CodeBuild,<br/>dentro de la VPC"]
   A --> API["APIs públicas de AWS"]
@@ -30,13 +33,15 @@ graph TB
   B --> ONP["On-premises, por la<br/>VPN o TGW de la VPC"]
 ```
 
-> **Dos condiciones pueden cambiar esta recomendación**
+> **Tres condiciones pueden cambiar esta recomendación**
 > 1. CodeBuild **no funciona en VPC compartidas por RAM** (*Resource Access Manager*; no es memoria RAM, sino el
 >    servicio que comparte de forma segura recursos de AWS entre cuentas, dentro de tu organización o de unidades
 >    organizativas). Si tus subredes son de otra cuenta, usa Fargate ([7.2](#72-tarea-de-fargate)) o EC2
 >    ([opción E](#e-ec2-con-el-runner-de-github)), que sí las admiten.
 > 2. Si un despliegue llega a on-premises, la VPC necesita **ruta hasta allí**. CodeBuild ahorra el cliente
 >    VPN, pero no crea esa conexión.
+> 3. GitHub solo puede exigir un aprobador en repos públicos o con **GitHub Enterprise**. Si tu repo es privado y
+>    tienes Free, Pro o Team, usa la [opción D](#d-codepipeline-con-codebuild), que aprueba en AWS.
 
 ## 2. Qué despliegues necesitan red privada
 
@@ -97,8 +102,8 @@ Dos roles en lugar de uno. Un pull request puede contener código sin revisar, y
 
 | Rol | Quién lo asume | Permisos |
 |---|---|---|
-| `terraform-plan` | jobs de un pull request | lectura, el lock del state y lanzar su propio build |
-| `terraform-apply` | jobs de `main` con el environment de esa cuenta aprobado | despliegue |
+| `terraform-plan` | pull requests, y el plan previo a cada `apply` | lectura, el lock del state, guardar el plan y lanzar su propio build |
+| `terraform-apply` | solo jobs de `main` que hayan pasado la aprobación del environment | despliegue |
 
 <details>
 <summary><code>bootstrap/account-baseline.yaml</code> · OIDC, bucket de state y los dos roles</summary>
@@ -158,7 +163,7 @@ Resources:
               - !Sub ${StateBucket.Arn}/*
             Condition: {Bool: {aws:SecureTransport: 'false'}}
 
-  # --- terraform-plan: solo lectura, para pull requests ---
+  # --- terraform-plan: solo lectura, para pull requests y para el plan previo al apply ---
   PlanRole:
     Type: AWS::IAM::Role
     Properties:
@@ -174,7 +179,9 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !Sub ${GitHubSubject}:pull_request
+                token.actions.githubusercontent.com:sub:
+                  - !Sub ${GitHubSubject}:pull_request
+                  - !Sub ${GitHubSubject}:ref:refs/heads/main
           - Effect: Allow
             Principal: {Service: codebuild.amazonaws.com}
             Action: sts:AssumeRole
@@ -189,11 +196,11 @@ Resources:
               - Effect: Allow
                 Action: [s3:PutObject, s3:DeleteObject]
                 Resource: !Sub ${StateBucket.Arn}/*.tflock
-              # El resto solo hace falta en la opcion B: subir el codigo,
-              # lanzar el build de plan y correr dentro de la VPC.
               - Effect: Allow
                 Action: s3:PutObject
                 Resource: !Sub ${StateBucket.Arn}/runs/plan/*
+              # El resto solo hace falta en la opcion B: lanzar el build de plan
+              # y correr dentro de la VPC.
               - Effect: Allow
                 Action: [codebuild:StartBuild, codebuild:StopBuild]
                 Resource: !Sub arn:aws:codebuild:*:${AWS::AccountId}:project/terraform-plan
@@ -209,6 +216,7 @@ Resources:
                 Condition: {StringEquals: {ec2:AuthorizedService: codebuild.amazonaws.com}}
 
   # --- terraform-apply: solo desde main y con el environment aprobado ---
+  # Con la opcion D, borra la primera entrada de Statement: solo desplegara el pipeline.
   ApplyRole:
     Type: AWS::IAM::Role
     Properties:
@@ -409,10 +417,43 @@ provider "aws" {
 
 Guarda en git el fichero `.terraform.lock.hcl` de cada stack: así todas las ejecuciones usan el mismo provider.
 
-### 3.4 Environments de GitHub
+### 3.4 Aprobación obligatoria en cada apply
 
-Uno por cuenta, con el mismo nombre que en `EnvironmentName`. Primero se protege `main`: si el repositorio no tiene ninguna rama
-protegida, GitHub deja desplegar desde cualquiera. El rol `terraform-apply` lo rechazaría igualmente, porque exige `main`.
+```mermaid
+graph TB
+  PR["Pull request<br/>plan informativo"] --> M["Merge a main"]
+  M --> P["Plan de dev<br/>se guarda con su huella"]
+  P --> A1{"Aprobación<br/>dev"}
+  A1 -->|"sí"| D["apply de ese<br/>mismo plan en dev"]
+  A1 -->|"no"| X["No se aplica nada"]
+  D --> P2["Plan de prod"]
+  P2 --> A2{"Aprobación<br/>prod"}
+  A2 -->|"sí"| D2["apply de ese<br/>mismo plan en prod"]
+  A2 -->|"no"| X
+```
+
+- **Se aprueba un plan concreto.** El `apply` usa el fichero guardado, no calcula otro. Antes comprueba su huella SHA-256, por si
+  alguien lo hubiera cambiado.
+- **Un plan viejo no sirve.** Si el state ha cambiado desde que se calculó, Terraform lo rechaza y hay que relanzar. A los 7 días, el
+  plan guardado se borra.
+- **No depende solo del workflow.** `terraform-apply` únicamente confía en jobs con el environment de esa cuenta. Un workflow que quite
+  la línea `environment` no consigue credenciales.
+
+**Dónde se aprueba depende del repositorio:**
+
+| Repositorio | ¿Puede GitHub exigir un aprobador? | Qué usar |
+|---|:--:|---|
+| Público, con cualquier plan | sí | A o B con [environments](#configurar-la-aprobación-en-github); C y E no son para repos públicos |
+| Privado con Enterprise | sí | A, B, C o E con environments |
+| Privado con Free, Pro o Team | **no** | [opción D](#d-codepipeline-con-codebuild) para todos los stacks, también los que no necesitan red privada; o [HCP Terraform](#79-hcp-terraform-con-agentes) si ya lo usas |
+
+Lanzar el `apply` a mano con `workflow_dispatch` no sustituye a la aprobación: lo puede hacer cualquiera con permiso de escritura, y AWS no
+distingue quién lo revisó.
+
+#### Configurar la aprobación en GitHub
+
+Un environment por cuenta, **todos con aprobador, también dev**, y con el mismo nombre que en `EnvironmentName`. Primero se protege
+`main`: si el repositorio no tiene ninguna rama protegida, GitHub deja desplegar desde cualquiera.
 
 ```bash
 gh api -X PUT repos/ORG/REPO/branches/main/protection --input - <<'JSON'
@@ -422,24 +463,26 @@ gh api -X PUT repos/ORG/REPO/branches/main/protection --input - <<'JSON'
 }
 JSON
 
-gh api -X PUT repos/ORG/REPO/environments/prod --input - <<'JSON'
+for env in dev prod; do
+  gh api -X PUT "repos/ORG/REPO/environments/$env" --input - <<'JSON'
 {
-  "deployment_branch_policy": {"protected_branches": true, "custom_branch_policies": false},
-  "reviewers": [{"type": "User", "id": 1234567}]
+  "reviewers": [{"type": "User", "id": 1234567}, {"type": "Team", "id": 7654321}],
+  "prevent_self_review": true,
+  "deployment_branch_policy": {"protected_branches": true, "custom_branch_policies": false}
 }
 JSON
+done
 ```
 
-El `id` sale de `gh api users/LOGIN --jq .id`. Para `dev`, el mismo environment sin `reviewers`. **En repos privados, lo disponible
-depende del plan de GitHub:**
+- Los `id` salen de `gh api users/LOGIN --jq .id` y `gh api orgs/ORG/teams/EQUIPO --jq .id`. Basta con que apruebe uno de la lista.
+- `prevent_self_review` impide que apruebe quien lanzó el despliegue. Si trabajas solo, ponlo a `false`, o nadie podrá aprobar.
+- **Desmarca a mano** *Allow administrators to bypass configured protection rules* en *Settings → Environments*, en cada uno. Viene
+  activado y deja que un administrador se salte la aprobación.
 
-| Plan | Environments | Aprobador obligatorio | Qué hacer |
-|---|:--:|:--:|---|
-| Free | no, ni ramas protegidas | no | quita `environment:` del workflow y usa `<prefijo>:ref:refs/heads/main` como `sub` de `terraform-apply`: se despliega al mezclar |
-| Pro y Team | sí | no | basta la revisión del pull request, o la opción D si quieres aprobar cada despliegue |
-| Enterprise | sí | sí | nada más |
+Para aprobar: abre la ejecución en *Actions*, lee la salida del job `plan` y pulsa *Review deployments*.
 
-En repos públicos, todo está disponible en cualquier plan.
+**Qué no cubre:** la aprobación protege el pipeline, no la cuenta. Un administrador de AWS puede seguir cambiando recursos o lanzando el build
+`terraform-apply` por su cuenta. Limita esos permisos con Identity Center y SCP.
 
 ### 3.5 Si algo falla o ya existía
 
@@ -453,18 +496,18 @@ En repos públicos, todo está disponible en cualquier plan.
 
 ## 4. Opciones principales
 
-| | Opción | Red privada | Paso manual por cuenta | USD al mes por cuenta* | Encaja si… |
-|---|---|:--:|---|--:|---|
-| **A** | Runner de GitHub | no | ninguno | 0–3 | el stack solo usa APIs de AWS |
-| **B** | **GitHub lanza CodeBuild** (recomendada) | sí | ninguno | 5–8 | quieres que todo lo cree Terraform |
-| **C** | CodeBuild como runner de GitHub | sí | autorizar la conexión | 5 | repo privado y workflows que no quieres reescribir |
-| **D** | CodePipeline + CodeBuild | sí | autorizar la conexión | 6 | quieres aprobar desde AWS el plan exacto que se aplica |
-| **E** | EC2 con el runner | sí | registrar el runner | 18 | VPC compartida, o jobs largos y muy frecuentes |
+| | Opción | Red privada | Dónde se aprueba | Paso manual por cuenta | USD al mes por cuenta* | Encaja si… |
+|---|---|:--:|---|---|--:|---|
+| **A** | Runner de GitHub | no | GitHub | ninguno | 0–3 | el stack solo usa APIs de AWS |
+| **B** | **GitHub lanza CodeBuild** (recomendada) | sí | GitHub | ninguno | 5–8 | quieres que todo lo cree Terraform |
+| **C** | CodeBuild como runner de GitHub | sí | GitHub | autorizar la conexión | 5 | repo privado y workflows que usan *actions* |
+| **D** | CodePipeline + CodeBuild | sí | **AWS** | autorizar la conexión | 6 | GitHub no puede exigir aprobador |
+| **E** | EC2 con el runner | sí | GitHub | registrar el runner | 18 | VPC compartida, o jobs largos y muy frecuentes |
 
 \* 100 ejecuciones de 5 minutos; cálculo en el [apartado 5](#5-costes).
 
-**Orden en todas:** capa 0 → conexión con GitHub (solo C y D) → workflow `platform` (B, C, D y E) → tus stacks. `platform.yml` es el de la
-opción A con otra carpeta.
+**Orden en todas:** capa 0 → conexión con GitHub (solo C y D) → workflow `platform` (B, C, D y E) → tus stacks.
+Mientras un despliegue espera la aprobación no se paga nada, ni en GitHub ni en AWS.
 
 ### A. Runner de GitHub
 
@@ -476,7 +519,109 @@ graph LR
   J -.->|"no llega"| P["Recursos privados"]
 ```
 
-`.github/workflows/app.yml`:
+Despliegue de una cuenta, desde el merge:
+
+```mermaid
+sequenceDiagram
+  actor P as Persona
+  participant G as GitHub Actions
+  participant I as IAM (OIDC)
+  participant S as Bucket S3
+  participant A as APIs de AWS
+  P->>G: merge a main
+  Note over G: job plan
+  G->>I: pide el rol terraform-plan
+  I-->>G: credenciales de solo lectura
+  G->>A: terraform plan
+  G->>S: guarda tfplan
+  Note over G: anota la huella SHA-256
+  G-->>P: pide aprobación
+  Note over P,G: en espera, sin runner encendido
+  alt aprueba
+    P->>G: Approve and deploy
+    Note over G: job apply
+    G->>I: pide el rol terraform-apply
+    I-->>G: credenciales de despliegue
+    S->>G: descarga tfplan
+    Note over G: comprueba la huella
+    G->>A: terraform apply tfplan
+    G-->>P: resultado
+  else rechaza
+    P->>G: Reject
+    Note over G: termina sin aplicar nada
+  end
+```
+
+Un workflow reutilizable hace el trabajo, y cada stack solo lo llama. `.github/workflows/terraform.yml`:
+
+```yaml
+name: terraform
+
+on:
+  workflow_call:
+    inputs:
+      stack: {type: string, required: true}
+      env: {type: string, required: true}
+      account: {type: string, required: true}
+      runner: {type: string, default: ubuntu-24.04}
+
+env:
+  AWS_REGION: eu-west-1
+  BUCKET: tfstate-${{ inputs.account }}-eu-west-1
+  STACK: ${{ inputs.stack }}
+
+jobs:
+  plan:
+    runs-on: ${{ inputs.runner }}
+    outputs:
+      key: ${{ steps.save.outputs.key }}
+      sha256: ${{ steps.save.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with: {terraform_version: 1.17.3, terraform_wrapper: false}
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ inputs.account }}:role/terraform-plan
+          aws-region: ${{ env.AWS_REGION }}
+      - run: terraform -chdir="$STACK" init -backend-config="$PWD/accounts/${{ inputs.env }}.s3.tfbackend"
+      - run: >-
+          terraform -chdir="$STACK" plan -input=false -lock-timeout=5m -out=tfplan
+          -var-file="$PWD/accounts/${{ inputs.env }}.tfvars"
+      # Guarda el plan que se va a aprobar, y su huella.
+      - id: save
+        if: github.event_name != 'pull_request'
+        run: |
+          key="runs/plan/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.tfplan"
+          aws s3 cp "$STACK/tfplan" "s3://$BUCKET/$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$STACK/tfplan" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  apply:
+    needs: plan
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ inputs.runner }}
+    environment: ${{ inputs.env }} # se detiene aqui hasta que alguien aprueba
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with: {terraform_version: 1.17.3, terraform_wrapper: false}
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ inputs.account }}:role/terraform-apply
+          aws-region: ${{ env.AWS_REGION }}
+      - run: terraform -chdir="$STACK" init -backend-config="$PWD/accounts/${{ inputs.env }}.s3.tfbackend"
+      # Aplica ese mismo plan: si alguien lo ha cambiado, la huella no coincide y falla.
+      - env:
+          KEY: ${{ needs.plan.outputs.key }}
+          SHA256: ${{ needs.plan.outputs.sha256 }}
+        run: |
+          aws s3 cp "s3://$BUCKET/$KEY" "$STACK/tfplan"
+          echo "$SHA256  $STACK/tfplan" | sha256sum --check
+          terraform -chdir="$STACK" apply -input=false -lock-timeout=5m tfplan
+```
+
+`.github/workflows/app.yml`, uno por stack:
 
 ```yaml
 name: app
@@ -487,64 +632,35 @@ on:
   push:
     branches: [main]
     paths: [stacks/app/**, accounts/**]
+  workflow_dispatch: # para relanzarlo a mano; tambien pide aprobacion
 
 permissions:
   contents: read
   id-token: write
 
-env:
-  AWS_REGION: eu-west-1
-  STACK: stacks/app
-
 jobs:
-  plan:
-    if: github.event_name == 'pull_request'
-    strategy: &accounts
-      max-parallel: 1 # primero dev; si falla, prod no empieza
+  app:
+    strategy:
+      max-parallel: 1 # prod no empieza hasta que dev esta aprobado y aplicado
       matrix:
         include:
           - {env: dev, account: '111111111111'}
           - {env: prod, account: '222222222222'}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
-        with: {terraform_version: 1.17.3, terraform_wrapper: false}
-      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
-        with:
-          role-to-assume: arn:aws:iam::${{ matrix.account }}:role/terraform-plan
-          aws-region: ${{ env.AWS_REGION }}
-      - run: terraform -chdir="$STACK" init -backend-config="$PWD/accounts/${{ matrix.env }}.s3.tfbackend"
-      - run: terraform -chdir="$STACK" plan -input=false -var-file="$PWD/accounts/${{ matrix.env }}.tfvars"
-
-  apply:
-    if: github.event_name == 'push'
-    strategy: *accounts
-    runs-on: ubuntu-24.04
-    environment: ${{ matrix.env }} # espera aqui la aprobacion
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
-        with: {terraform_version: 1.17.3, terraform_wrapper: false}
-      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
-        with:
-          role-to-assume: arn:aws:iam::${{ matrix.account }}:role/terraform-apply
-          aws-region: ${{ env.AWS_REGION }}
-      - run: terraform -chdir="$STACK" init -backend-config="$PWD/accounts/${{ matrix.env }}.s3.tfbackend"
-      - run: >-
-          terraform -chdir="$STACK" apply -input=false -auto-approve -lock-timeout=5m
-          -var-file="$PWD/accounts/${{ matrix.env }}.tfvars"
+    uses: ./.github/workflows/terraform.yml
+    with:
+      stack: stacks/app
+      env: ${{ matrix.env }}
+      account: ${{ matrix.account }}
 ```
+
+En un pull request solo corre `plan`. En `main`, `apply` espera la aprobación de cada cuenta, una detrás de otra. Si se rechaza dev, prod ni
+siquiera empieza.
 
 Una cuenta nueva es una línea en `matrix` y sus dos ficheros en `accounts/`. Los ID de cuenta no son secretos. En un repo público,
 la salida del `plan` la ve cualquiera, y los pull requests desde un fork fallan porque GitHub no les da token OIDC.
 
-**`platform.yml`, para las opciones B a E:** copia este fichero y cambia tres cosas.
-
-1. `name: platform`, y `stacks/app` por `platform/runner` (B), `platform/github-runner` (C), `platform/pipeline` (D) o
-   `platform/ec2-runner` (E).
-2. Añade `workflow_dispatch:` dentro de `on:`, para poder recrear el entorno a mano.
-3. En el job `apply`, `if: github.event_name != 'pull_request'`.
+**`platform.yml`, para las opciones B a E**, es una copia de `app.yml` con otro `name` y con `stacks/app` cambiado por la carpeta de la
+opción: `platform/runner` (B), `platform/github-runner` (C), `platform/pipeline` (D) o `platform/ec2-runner` (E). También pide aprobación.
 
 ### B. GitHub lanza CodeBuild (recomendada)
 
@@ -561,8 +677,44 @@ graph TB
   end
   J -->|"1 · sube el zip"| S3
   J -->|"2 · StartBuild"| CB
-  S3 --> CB
+  S3 <-->|"código y plan"| CB
   CB -->|"3 · logs y resultado"| J
+```
+
+Despliegue de una cuenta, desde el merge. GitHub obtiene las credenciales igual que en A:
+
+```mermaid
+sequenceDiagram
+  actor P as Persona
+  participant G as GitHub Actions
+  participant S as Bucket S3
+  participant C as CodeBuild en la VPC
+  participant R as Recurso privado
+  P->>G: merge a main
+  Note over G: job plan, rol terraform-plan
+  G->>S: sube el código
+  G->>C: StartBuild terraform-plan
+  S->>C: descarga el código
+  C->>R: terraform plan
+  C->>S: guarda plan.zip (código y tfplan)
+  C-->>G: logs y resultado
+  Note over G: anota la huella SHA-256
+  G-->>P: pide aprobación
+  Note over P,C: en espera, sin nada encendido
+  alt aprueba
+    P->>G: Approve and deploy
+    Note over G: job apply, rol terraform-apply
+    S->>G: descarga plan.zip
+    Note over G: comprueba la huella
+    G->>S: lo copia a runs/apply
+    G->>C: StartBuild terraform-apply
+    S->>C: descarga plan.zip
+    C->>R: terraform apply tfplan
+    C-->>G: logs y resultado
+  else rechaza
+    P->>G: Reject
+    Note over G: termina sin aplicar nada
+  end
 ```
 
 - **A favor:** sin webhook, sin token y sin conexión que autorizar. GitHub no registra ningún runner, así que sirve también
@@ -574,7 +726,10 @@ graph TB
 
 ```hcl
 locals {
-  commands = { plan = "plan", apply = "apply -auto-approve -lock-timeout=5m" }
+  commands = {
+    plan  = "plan -input=false -lock-timeout=5m -out=tfplan -var-file=\"$PWD/accounts/$TF_ENV.tfvars\""
+    apply = "apply -input=false -lock-timeout=5m tfplan" # solo el plan ya aprobado
+  }
 }
 
 # Es lo que se autoriza en el recurso privado (RDS, EKS) o en el firewall.
@@ -606,18 +761,26 @@ resource "aws_codebuild_project" "runner" {
   depends_on    = [aws_cloudwatch_log_group.runner]
 
   source {
-    type      = "NO_SOURCE" # el codigo lo aporta cada ejecucion
-    buildspec = <<-YAML
-      version: 0.2
-      phases:
-        build:
-          commands:
-            - terraform -chdir="$STACK" init -backend-config="$PWD/accounts/$TF_ENV.s3.tfbackend"
-            - terraform -chdir="$STACK" ${each.value} -input=false -var-file="$PWD/accounts/$TF_ENV.tfvars"
-    YAML
+    type = "NO_SOURCE" # el codigo lo aporta cada ejecucion
+    buildspec = yamlencode({
+      version = 0.2
+      phases = { build = { commands = [
+        "terraform -chdir=\"$STACK\" init -backend-config=\"$PWD/accounts/$TF_ENV.s3.tfbackend\"",
+        "terraform -chdir=\"$STACK\" ${each.value}",
+      ] } }
+      artifacts = { files = ["**/*"], exclude-paths = ["**/.terraform/**/*"] }
+    })
   }
 
-  artifacts { type = "NO_ARTIFACTS" }
+  # plan guarda el codigo y el plan en runs/plan/<id del build>/plan.zip; apply no guarda nada.
+  artifacts {
+    type           = each.key == "plan" ? "S3" : "NO_ARTIFACTS"
+    location       = each.key == "plan" ? "tfstate-${var.account_id}-${var.region}" : null
+    path           = each.key == "plan" ? "runs/plan" : null
+    namespace_type = each.key == "plan" ? "BUILD_ID" : null
+    name           = each.key == "plan" ? "plan.zip" : null
+    packaging      = each.key == "plan" ? "ZIP" : null
+  }
 
   environment {
     type         = "LINUX_CONTAINER"
@@ -633,78 +796,86 @@ resource "aws_codebuild_project" "runner" {
 }
 ```
 
-`.github/workflows/app-private.yml`:
+`.github/workflows/terraform-private.yml`. Es el equivalente de `terraform.yml`, con los dos pasos de Terraform dentro de CodeBuild:
 
 ```yaml
-name: app-private
+name: terraform-private
 
 on:
-  pull_request:
-    paths: [stacks/app/**, accounts/**]
-  push:
-    branches: [main]
-    paths: [stacks/app/**, accounts/**]
-
-permissions:
-  contents: read
-  id-token: write
+  workflow_call:
+    inputs:
+      stack: {type: string, required: true}
+      env: {type: string, required: true}
+      account: {type: string, required: true}
 
 env:
   AWS_REGION: eu-west-1
-  STACK: stacks/app
+  BUCKET: tfstate-${{ inputs.account }}-eu-west-1
+  STACK: ${{ inputs.stack }}
+  TF_ENV: ${{ inputs.env }}
+  RUN: ${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
   plan:
-    if: github.event_name == 'pull_request'
-    strategy: &accounts
-      max-parallel: 1 # primero dev; si falla, prod no empieza
-      matrix:
-        include:
-          - {env: dev, account: '111111111111'}
-          - {env: prod, account: '222222222222'}
     runs-on: ubuntu-24.04
-    env:
-      TF_ENV: ${{ matrix.env }}
-      SOURCE: tfstate-${{ matrix.account }}-eu-west-1/runs/plan/${{ github.run_id }}-${{ github.run_attempt }}.zip
+    outputs:
+      key: ${{ steps.save.outputs.key }}
+      sha256: ${{ steps.save.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: arn:aws:iam::${{ matrix.account }}:role/terraform-plan
+          role-to-assume: arn:aws:iam::${{ inputs.account }}:role/terraform-plan
           aws-region: ${{ env.AWS_REGION }}
-      - run: git archive --format=zip -o source.zip HEAD && aws s3 cp source.zip "s3://$SOURCE"
-      - uses: aws-actions/aws-codebuild-run-build@7e46c3fa1c1f217e26a73712796b1f78938b534b # v1.0.19
+      - run: git archive --format=zip -o source.zip HEAD && aws s3 cp source.zip "s3://$BUCKET/runs/plan/$RUN.zip"
+      - id: build
+        uses: aws-actions/aws-codebuild-run-build@7e46c3fa1c1f217e26a73712796b1f78938b534b # v1.0.19
         with:
           project-name: terraform-plan
           source-type-override: S3
-          source-location-override: ${{ env.SOURCE }}
+          source-location-override: ${{ env.BUCKET }}/runs/plan/${{ env.RUN }}.zip
           env-vars-for-codebuild: STACK, TF_ENV
+      # CodeBuild ha dejado en S3 un zip con el codigo y el plan. Anota cual es, y su huella.
+      - id: save
+        if: github.event_name != 'pull_request'
+        env:
+          BUILD_ID: ${{ steps.build.outputs.aws-build-id }}
+        run: |
+          key="runs/plan/${BUILD_ID#*:}/plan.zip"
+          aws s3 cp "s3://$BUCKET/$key" plan.zip
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum plan.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
   apply:
-    if: github.event_name == 'push'
-    strategy: *accounts
+    needs: plan
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
-    environment: ${{ matrix.env }}
-    env:
-      TF_ENV: ${{ matrix.env }}
-      SOURCE: tfstate-${{ matrix.account }}-eu-west-1/runs/apply/${{ github.run_id }}-${{ github.run_attempt }}.zip
+    environment: ${{ inputs.env }} # se detiene aqui hasta que alguien aprueba
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          role-to-assume: arn:aws:iam::${{ matrix.account }}:role/terraform-apply
+          role-to-assume: arn:aws:iam::${{ inputs.account }}:role/terraform-apply
           aws-region: ${{ env.AWS_REGION }}
-      - run: git archive --format=zip -o source.zip HEAD && aws s3 cp source.zip "s3://$SOURCE"
+      # Comprueba la huella y lo copia donde un pull request no puede escribir.
+      - env:
+          KEY: ${{ needs.plan.outputs.key }}
+          SHA256: ${{ needs.plan.outputs.sha256 }}
+        run: |
+          aws s3 cp "s3://$BUCKET/$KEY" plan.zip
+          echo "$SHA256  plan.zip" | sha256sum --check
+          aws s3 cp plan.zip "s3://$BUCKET/runs/apply/$RUN.zip"
       - uses: aws-actions/aws-codebuild-run-build@7e46c3fa1c1f217e26a73712796b1f78938b534b # v1.0.19
         with:
           project-name: terraform-apply
           source-type-override: S3
-          source-location-override: ${{ env.SOURCE }}
+          source-location-override: ${{ env.BUCKET }}/runs/apply/${{ env.RUN }}.zip
           env-vars-for-codebuild: STACK, TF_ENV
 ```
 
+El stack lo llama igual que en la opción A, con `uses: ./.github/workflows/terraform-private.yml`.
+
 **Para que llegue al destino**, el recurso privado debe admitir el security group `terraform-runner`. En repos públicos, añade
-`hide-cloudwatch-logs: true` a la action, o el plan quedará a la vista de cualquiera.
+`hide-cloudwatch-logs: true` a la action, o el plan quedará a la vista de cualquiera. Quien aprueba lo lee entonces en CloudWatch Logs.
 
 **Si el destino es EKS**, los dos roles necesitan además un *access entry* (está en
 [7.13](#713-endpoint-público-protegido-por-iam)). La imagen de Terraform no trae AWS CLI, así que la autenticación con
@@ -730,6 +901,42 @@ graph TB
   CN["Conexión con GitHub<br/>CodeConnections"] --- CB
   CB -->|"ejecuta los steps"| W
   CB --> R["Recurso privado"]
+```
+
+Despliegue de una cuenta, desde el merge. CodeBuild arranca dos veces, una por job:
+
+```mermaid
+sequenceDiagram
+  actor P as Persona
+  participant G as GitHub
+  participant C as CodeBuild en la VPC
+  participant S as Bucket S3
+  participant R as Recurso privado
+  P->>G: merge a main
+  G->>C: webhook, job plan en cola
+  Note over C: arranca el primer runner
+  C->>G: recoge el job plan
+  Note over C: asume terraform-plan por OIDC
+  C->>R: terraform plan
+  C->>S: guarda tfplan
+  C-->>G: logs y huella SHA-256
+  Note over C: el runner se apaga
+  G-->>P: pide aprobación
+  Note over P,C: en espera, sin nada encendido
+  alt aprueba
+    P->>G: Approve and deploy
+    G->>C: webhook, job apply en cola
+    Note over C: arranca otro runner
+    C->>G: recoge el job apply
+    Note over C: asume terraform-apply por OIDC
+    S->>C: descarga tfplan
+    Note over C: comprueba la huella
+    C->>R: terraform apply tfplan
+    C-->>G: logs y resultado
+  else rechaza
+    P->>G: Reject
+    Note over G: termina sin aplicar nada
+  end
 ```
 
 - **A favor:** las *actions* funcionan igual, y cada job estrena máquina.
@@ -865,10 +1072,10 @@ resource "aws_codebuild_webhook" "runner" {
 
 </details>
 
-El workflow es el de la opción A con otra línea `runs-on` en los dos jobs:
+Los workflows son los de la opción A. En `app.yml` se añade una línea a `with`:
 
 ```yaml
-    runs-on: codebuild-runner-${{ matrix.env }}-${{ github.run_id }}-${{ github.run_attempt }}
+      runner: codebuild-runner-${{ matrix.env }}-${{ github.run_id }}-${{ github.run_attempt }}
 ```
 
 ### D. CodePipeline con CodeBuild
@@ -877,19 +1084,46 @@ El workflow es el de la opción A con otra línea `runs-on` en los dos jobs:
 graph LR
   GH["Push a main<br/>en GitHub"] -->|"CodeConnections"| S["Source"]
   S --> P["CodeBuild<br/>plan"]
-  P -->|"tfplan"| M{"Aprobación<br/>manual"}
+  P -->|"tfplan"| M{"Aprobación<br/>manual en AWS"}
   M --> A["CodeBuild<br/>apply del tfplan"]
+```
+
+Despliegue de una cuenta, desde el merge. GitHub solo avisa del cambio; la aprobación se da en AWS:
+
+```mermaid
+sequenceDiagram
+  actor P as Persona
+  participant G as GitHub
+  participant L as CodePipeline
+  participant C as CodeBuild en la VPC
+  participant R as Recurso privado
+  P->>G: merge a main
+  G->>L: aviso por CodeConnections
+  L->>G: descarga el código
+  L->>C: paso Plan, rol pipeline-plan
+  C->>R: terraform plan
+  C-->>L: artefacto con código y tfplan
+  L-->>P: paso Approve, pendiente
+  Note over P,L: hasta 7 días en espera, sin nada encendido
+  alt aprueba
+    P->>L: Approve, con permiso de IAM
+    L->>C: paso Apply, rol terraform-apply
+    C->>R: terraform apply tfplan
+    C-->>L: resultado
+  else rechaza o no responde
+    Note over L: la ejecución falla sin aplicar nada
+  end
 ```
 
 Es la lectura literal de «lanzar desde cada cuenta»: GitHub guarda el código y lo demás ocurre en AWS.
 
-- **A favor:** se aplica **exactamente el plan aprobado**, y la aprobación es gratis con cualquier plan de GitHub.
+- **A favor:** la aprobación es obligatoria con **cualquier plan de GitHub**, es gratis y se controla con IAM.
 - **En contra:** hay un pipeline por stack y cuenta, y el resultado no se ve en el pull request.
 
 Necesita la conexión de la opción C. Añade a `accounts/dev.tfvars` las variables `repository`, `connection_arn` y `stacks`.
 
 <details>
-<summary><code>platform/pipeline/main.tf</code> · proyecto, rol y un pipeline por stack</summary>
+<summary><code>platform/pipeline/main.tf</code> · roles, proyectos y un pipeline por stack</summary>
 
 ```hcl
 variable "repository" { type = string }     # ORG/REPO
@@ -914,36 +1148,90 @@ resource "aws_s3_bucket" "artifacts" {
   force_destroy = true
 }
 
+locals {
+  builds = {
+    pipeline-plan   = "plan -input=false -lock-timeout=5m -out=tfplan -var-file=\"$PWD/accounts/${var.environment}.tfvars\""
+    terraform-apply = "apply -input=false -lock-timeout=5m tfplan" # solo el plan ya aprobado
+  }
+}
+
+# El plan corre antes de la aprobacion: rol propio, de solo lectura e inaccesible desde GitHub.
+resource "aws_iam_role" "plan" {
+  name = "pipeline-plan"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "codebuild.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+      Condition = { ArnLike = { "aws:SourceArn" = "arn:aws:codebuild:*:${var.account_id}:project/pipeline-plan" } }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "plan" {
+  role       = aws_iam_role.plan.name
+  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+}
+
+resource "aws_iam_role_policy" "plan" {
+  role = aws_iam_role.plan.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:DeleteObject"]
+        Resource = "arn:aws:s3:::tfstate-${var.account_id}-${var.region}/*.tflock"
+      },
+      {
+        Effect   = "Allow"
+        Action   = "s3:PutObject"
+        Resource = "${aws_s3_bucket.artifacts.arn}/*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+        Resource = "${aws_cloudwatch_log_group.terraform["pipeline-plan"].arn}:*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["ec2:CreateNetworkInterface", "ec2:DeleteNetworkInterface"]
+        Resource = "*"
+      },
+      {
+        Effect    = "Allow"
+        Action    = "ec2:CreateNetworkInterfacePermission"
+        Resource  = "arn:aws:ec2:${var.region}:${var.account_id}:network-interface/*"
+        Condition = { StringEquals = { "ec2:AuthorizedService" = "codebuild.amazonaws.com" } }
+      },
+    ]
+  })
+}
+
 resource "aws_cloudwatch_log_group" "terraform" {
-  name              = "/aws/codebuild/terraform-apply"
+  for_each          = local.builds
+  name              = "/aws/codebuild/${each.key}"
   retention_in_days = 30
 }
 
-# Un solo proyecto, con el rol terraform-apply: el codigo ya viene revisado de main.
+# Dos proyectos, pipeline-plan y terraform-apply, cada uno con el rol del mismo nombre.
 resource "aws_codebuild_project" "terraform" {
-  name         = "terraform-apply"
-  service_role = "arn:aws:iam::${var.account_id}:role/terraform-apply"
-  depends_on   = [aws_cloudwatch_log_group.terraform]
+  for_each     = local.builds
+  name         = each.key
+  service_role = "arn:aws:iam::${var.account_id}:role/${each.key}"
+  depends_on   = [aws_iam_role_policy.plan, aws_iam_role_policy_attachment.plan]
 
   source {
-    type      = "CODEPIPELINE"
-    buildspec = <<-YAML
-      version: 0.2
-      phases:
-        build:
-          commands:
-            - cd "$STACK"
-            - terraform init -backend-config="$CODEBUILD_SRC_DIR/accounts/${var.environment}.s3.tfbackend"
-            - |
-              if [ "$ACTION" = plan ]; then
-                terraform plan -input=false -out=tfplan -var-file="$CODEBUILD_SRC_DIR/accounts/${var.environment}.tfvars"
-              else
-                terraform apply -input=false -lock-timeout=5m tfplan
-              fi
-      artifacts:
-        files: ['**/*']
-        exclude-paths: ['**/.terraform/**/*']
-    YAML
+    type = "CODEPIPELINE"
+    buildspec = yamlencode({
+      version = 0.2
+      phases = { build = { commands = [
+        "terraform -chdir=\"$STACK\" init -backend-config=\"$PWD/accounts/${var.environment}.s3.tfbackend\"",
+        "terraform -chdir=\"$STACK\" ${each.value}",
+      ] } }
+      artifacts = { files = ["**/*"], exclude-paths = ["**/.terraform/**/*"] }
+    })
   }
 
   artifacts { type = "CODEPIPELINE" }
@@ -987,7 +1275,7 @@ resource "aws_iam_role_policy" "pipeline" {
       {
         Effect   = "Allow"
         Action   = ["codebuild:StartBuild", "codebuild:BatchGetBuilds"]
-        Resource = aws_codebuild_project.terraform.arn
+        Resource = [for p in aws_codebuild_project.terraform : p.arn]
       },
       {
         Effect   = "Allow"
@@ -1003,7 +1291,7 @@ resource "aws_codepipeline" "terraform" {
   name          = replace(each.value, "/", "-")
   role_arn      = aws_iam_role.pipeline.arn
   pipeline_type = "V2"
-  depends_on    = [aws_iam_role_policy.pipeline]
+  depends_on    = [aws_iam_role_policy.pipeline, aws_codebuild_project.terraform]
 
   artifact_store {
     type     = "S3"
@@ -1046,15 +1334,13 @@ resource "aws_codepipeline" "terraform" {
       input_artifacts  = ["source"]
       output_artifacts = ["plan"]
       configuration = {
-        ProjectName = aws_codebuild_project.terraform.name
-        EnvironmentVariables = jsonencode([
-          { name = "STACK", value = each.value },
-          { name = "ACTION", value = "plan" },
-        ])
+        ProjectName          = "pipeline-plan"
+        EnvironmentVariables = jsonencode([{ name = "STACK", value = each.value }])
       }
     }
   }
 
+  # Nada se aplica hasta que alguien aprueba aqui, en todas las cuentas.
   stage {
     name = "Approve"
     action {
@@ -1076,11 +1362,8 @@ resource "aws_codepipeline" "terraform" {
       version         = "1"
       input_artifacts = ["plan"] # aplica exactamente el plan aprobado
       configuration = {
-        ProjectName = aws_codebuild_project.terraform.name
-        EnvironmentVariables = jsonencode([
-          { name = "STACK", value = each.value },
-          { name = "ACTION", value = "apply" },
-        ])
+        ProjectName          = "terraform-apply"
+        EnvironmentVariables = jsonencode([{ name = "STACK", value = each.value }])
       }
     }
   }
@@ -1089,13 +1372,33 @@ resource "aws_codepipeline" "terraform" {
 
 </details>
 
-No hay workflow de despliegue: cada pipeline arranca cuando un push a `main` toca su stack.
+Cada pipeline arranca cuando un push a `main` toca su stack, calcula el plan y se detiene. Quien aprueba lo lee en los logs del paso *Plan*. Si
+nadie responde en 7 días, la ejecución falla.
 
-**El `plan` usa aquí el rol `terraform-apply`**, a propósito. `terraform-plan` es accesible desde un pull request: si pudiera
-escribir en el bucket de artefactos, alguien podría cambiar el plan después de aprobado. A cambio, el código ya mezclado en `main`
-corre con permisos de despliegue antes de la aprobación, así que la revisión del pull request es obligatoria.
+**Si GitHub no puede exigir aprobador**, hay que cerrar la otra puerta para que todo pase por aquí:
 
-El `tfplan` puede contener secretos en claro: limita quién lee ese bucket. D y B comparten el nombre del proyecto
+1. En `account-baseline.yaml`, borra la primera entrada de `Statement` de `ApplyRole`, la de OIDC. GitHub ya no podrá aplicar nada.
+2. Un administrador crea el pipeline una vez en cada cuenta. Terraform muestra el plan y pide confirmación:
+
+   ```bash
+   terraform -chdir=platform/pipeline init -backend-config="$PWD/accounts/dev.s3.tfbackend"
+   terraform -chdir=platform/pipeline apply -var-file="$PWD/accounts/dev.tfvars"
+   ```
+
+3. Incluye `platform/pipeline` en `stacks`. Desde ese momento, el pipeline se actualiza a sí mismo, también con aprobación.
+4. En `app.yml` deja solo `pull_request`, para seguir viendo el plan antes de mezclar.
+
+**Quién puede aprobar** lo decide este permiso. Dáselo solo a los aprobadores, y a los demás, acceso de lectura a CodePipeline:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": "codepipeline:PutApprovalResult",
+  "Resource": "arn:aws:codepipeline:eu-west-1:111111111111:*/Approve/Approve"
+}
+```
+
+El `tfplan` puede contener secretos en claro: limita quién lee el bucket de artefactos. D y B comparten el nombre del proyecto
 `terraform-apply`, así que en cada cuenta se elige una de las dos.
 
 ### E. EC2 con el runner de GitHub
@@ -1107,10 +1410,42 @@ graph TB
   T["Tú: parches, disco,<br/>versión del runner"] -.-> I
 ```
 
+Despliegue de una cuenta, desde el merge. Los dos jobs corren en la misma máquina, que no se apaga:
+
+```mermaid
+sequenceDiagram
+  actor P as Persona
+  participant G as GitHub
+  participant E as EC2 con el runner
+  participant S as Bucket S3
+  participant R as Recurso privado
+  E->>G: conexión saliente, espera trabajo
+  P->>G: merge a main
+  G-->>E: job plan
+  Note over E: asume terraform-plan por OIDC
+  E->>R: terraform plan
+  E->>S: guarda tfplan
+  E-->>G: logs y huella SHA-256
+  G-->>P: pide aprobación
+  Note over P,E: en espera, la EC2 sigue encendida
+  alt aprueba
+    P->>G: Approve and deploy
+    G-->>E: job apply
+    Note over E: asume terraform-apply por OIDC
+    S->>E: descarga tfplan
+    Note over E: comprueba la huella
+    E->>R: terraform apply tfplan
+    E-->>G: logs y resultado
+  else rechaza
+    P->>G: Reject
+    Note over G: termina sin aplicar nada
+  end
+```
+
 - **A favor:** funciona en cualquier VPC, también en las compartidas, y no tiene límite práctico de duración.
 - **En contra:** es la que más mantenimiento pide y cuesta lo mismo sin uso. Tampoco es apta para repos públicos.
-- **Riesgo propio:** la máquina se reutiliza. El código de un pull request puede dejar algo que actúe después, durante un `apply` con
-  permisos de despliegue. Deja el job `plan` en `ubuntu-24.04` si no necesita red privada, o usa una instancia para cada uno.
+- **Riesgo propio:** la máquina se reutiliza. El código de un pull request puede dejar algo que actúe después, durante un `apply` ya
+  aprobado. Si te preocupa, usa una instancia para `plan` y otra para `apply`.
 
 <details>
 <summary><code>platform/ec2-runner/main.tf</code> · instancia sin puertos de entrada</summary>
@@ -1193,10 +1528,10 @@ sudo -u ec2-user ./config.sh --unattended --url https://github.com/ORG/REPO --la
 sudo ./svc.sh install ec2-user && sudo ./svc.sh start
 ```
 
-El workflow es el de la opción A con otra línea `runs-on` en los dos jobs:
+Los workflows son los de la opción A. En `app.yml` se añade una línea a `with`:
 
 ```yaml
-    runs-on: [self-hosted, 'ec2-${{ matrix.env }}']
+      runner: ec2-${{ matrix.env }}
 ```
 
 ## 5. Costes
@@ -1233,12 +1568,14 @@ GitHub anunció un cargo de 0,002 USD por minuto para runners self-hosted (afect
 | Práctica | Dónde |
 |---|---|
 | Credenciales temporales por OIDC, sin claves guardadas | roles de 3.1 |
-| Lectura en el pull request, escritura solo desde `main` y con environment | `sub` y `ref` en los roles de 3.1 |
+| **Aprobación en cada `apply`, en todas las cuentas**, exigida también por IAM | 3.4 y el rol `terraform-apply` |
+| Se aplica exactamente el plan aprobado, y uno antiguo se rechaza | plan guardado y huella en los workflows; artefacto en D |
+| Solo lectura hasta la aprobación | rol `terraform-plan`, y `pipeline-plan` en D |
 | Un state por cuenta y por stack, versionado, cifrado, privado y con lock nativo de S3 | bucket de 3.1 y `backend` de 3.3 |
 | El pipeline no puede cambiar sus propios roles ni el OIDC | política `protect-baseline` de 3.1 |
 | Terraform se niega a actuar en la cuenta equivocada | `allowed_account_ids` |
 | Versiones fijas: actions por SHA, Terraform exacto, provider con lock file | workflows y 3.3 |
-| Primero dev; si falla, prod no empieza | `max-parallel: 1` |
+| Primero dev; si falla o se rechaza, prod no empieza | `max-parallel: 1` |
 | Sin puertos de entrada, logs con caducidad, IMDSv2 | security groups y opciones B a E |
 
 **Añádelas antes de usarlo en producción:**
@@ -1249,9 +1586,7 @@ GitHub anunció un cargo de 0,002 USD por minuto para runners self-hosted (afect
 | Secretos fuera del state | `manage_master_user_password = true` en RDS; en el resto, *ephemeral resources* y argumentos *write-only* (`password_wo`) |
 | Limitar quién lee el state | hoy lo lee cualquiera con `ReadOnlyAccess` en la cuenta. Con una CMK de KMS (1 USD al mes) solo lo leen los roles que autorices, y los dos de Terraform tienen que estar entre ellos |
 | Revisar antes de mezclar | `terraform fmt -check`, `validate`, `tflint` y `trivy config` como checks obligatorios del pull request, en un workflow sin filtro `paths`: si no se ejecuta, el check se queda pendiente |
-| Aplicar exactamente lo revisado | en A, B, C y E, `apply` calcula un plan nuevo; si no te vale, opción D |
-| Detectar cambios hechos a mano | un workflow con `schedule` que lance `plan -detailed-exitcode`: el código 2 significa que hay diferencias. Ahí el `sub` es `<prefijo>:ref:refs/heads/main`, y hay que añadirlo a la confianza de `terraform-plan` |
-| Que un despliegue antiguo no pise a uno nuevo | `concurrency: app-${{ matrix.env }}` en el job `apply`, y rechazar las aprobaciones viejas |
+| Detectar cambios hechos a mano | un workflow con `schedule` que lance `plan -detailed-exitcode`: el código 2 significa que hay diferencias. Solo necesita `terraform-plan` |
 | Auditar el acceso al state | *data events* de CloudTrail en el bucket |
 
 ## 7. Otras alternativas
@@ -1271,23 +1606,26 @@ graph TB
   E --> E1["7.13 · 7.14 · 7.15"]
 ```
 
-| Alternativa | Coste fijo, USD al mes | Mantenimiento | Qué tiene que existir antes | Cuándo elegirla |
+| Alternativa | Coste fijo, USD al mes | Mantenimiento | Quién aprueba el `apply` | Cuándo elegirla |
 |---|--:|---|---|---|
-| 7.1 EC2 efímeros | ≈ 0 | alto | como B, y una GitHub App | mucho volumen |
-| 7.2 Fargate | 0 | medio | como B | VPC compartida o sin NAT |
-| 7.3 Runners en EKS | 73 + nodos | alto | el clúster | ya hay EKS en cada cuenta |
-| 7.4 Run Command | 0 | bajo | una instancia | solución provisional |
-| 7.5 VPN en el job | 73 | medio | el endpoint y los certificados | transición corta |
-| 7.6 Túnel de SSM | 7 | bajo | una instancia | uno o dos destinos fijos |
-| 7.7 Red de Azure | VPN entre nubes | alto | la VNET conectada | ya usas Azure |
-| 7.8 CodeBuild central | 219 con TGW | bajo | una sola cuenta preparada | el TGW ya está pagado |
-| 7.9 HCP Terraform | según recursos | medio | el agente | quieres políticas y aprobaciones gestionadas |
-| 7.10 Service Catalog | el motor | alto | el motor central | autoservicio para personas |
-| 7.11 Atlantis | 29 + balanceador | medio | el servicio encendido | el equipo trabaja en el pull request |
-| 7.12 AFT | Control Tower | alto | Control Tower | se crean cuentas a menudo |
-| 7.13 Endpoint público | 0 | ninguno | nada | dev |
-| 7.14 GitOps | 0 sobre EKS | bajo | Argo CD en el clúster | cargas en Kubernetes |
-| 7.15 CloudShell | 0 | ninguno | nada | emergencias |
+| 7.1 EC2 efímeros | ≈ 0 | alto | GitHub | mucho volumen |
+| 7.2 Fargate | 0 | medio | GitHub, pero no el plan exacto | VPC compartida o sin NAT |
+| 7.3 Runners en EKS | 73 + nodos | alto | GitHub | ya hay EKS en cada cuenta |
+| 7.4 Run Command | 0 | bajo | GitHub, pero sin ver un plan | solución provisional |
+| 7.5 VPN en el job | 73 | medio | GitHub | transición corta |
+| 7.6 Túnel de SSM | 7 | bajo | GitHub | uno o dos destinos fijos |
+| 7.7 Red de Azure | VPN entre nubes | alto | GitHub | ya usas Azure |
+| 7.8 CodeBuild central | 219 con TGW | bajo | GitHub | el TGW ya está pagado |
+| 7.9 HCP Terraform | según recursos | medio | HCP Terraform, **con cualquier plan de GitHub** | quieres políticas y aprobaciones gestionadas |
+| 7.10 Service Catalog | el motor | alto | **nadie**: lanza quien tiene acceso | autoservicio para personas |
+| 7.11 Atlantis | 29 + balanceador | medio | la revisión del pull request | el equipo trabaja en el pull request |
+| 7.12 AFT | Control Tower | alto | la revisión del pull request | se crean cuentas a menudo |
+| 7.13 Endpoint público | 0 | ninguno | GitHub | dev |
+| 7.14 GitOps | 0 sobre EKS | bajo | quien sincroniza en Argo CD | cargas en Kubernetes |
+| 7.15 CloudShell | 0 | ninguno | la misma persona que lanza | emergencias |
+
+Donde pone GitHub valen las condiciones de [3.4](#34-aprobación-obligatoria-en-cada-apply): repo público o Enterprise. **7.10 y 7.15 no cumplen el
+requisito de aprobación**; quedan como referencia.
 
 Todas parten de la [capa 0](#31-capa-0-credenciales-y-state), salvo que se diga otra cosa. El HCL va debajo de la cabecera de
 3.3.
@@ -1307,7 +1645,8 @@ graph LR
 Es la opción E sin restos entre jobs ni instancia encendida. A cambio hay Lambdas, colas y una GitHub App que
 mantener **por cuenta**. Solo para repos privados.
 
-El módulo necesita el código de sus Lambdas antes del `plan`. Es un paso más en los dos jobs de `platform.yml`:
+El módulo necesita el código de sus Lambdas antes del `plan`. Haz una copia de `terraform.yml` para este stack y añade este paso en los dos
+jobs, antes de `init`:
 
 ```yaml
       - run: |
@@ -1357,10 +1696,11 @@ module "runners" {
 output "webhook_url" { value = module.runners.webhook.endpoint } # se pone en la GitHub App
 ```
 
-Las dos variables sensibles se pasan desde secrets de GitHub, como `TF_VAR_app_key_base64` y `TF_VAR_webhook_secret`.
+Las dos variables sensibles salen de secrets de GitHub. En el job `plan` de esa copia, `env` define `TF_VAR_app_key_base64` y
+`TF_VAR_webhook_secret`; en quien la llama, `secrets: inherit`.
 
-En la GitHub App, activa el evento *Workflow job* y pon `webhook_url` como destino. En el workflow, usa
-`runs-on: [self-hosted, 'ec2-${{ matrix.env }}']`.
+En la GitHub App, activa el evento *Workflow job* y pon `webhook_url` como destino. En `app.yml`, añade
+`runner: ec2-${{ matrix.env }}` a `with`.
 
 #### 7.2 Tarea de Fargate
 
@@ -1377,7 +1717,7 @@ con `assignPublicIp = "ENABLED"` en una subred pública, también **sin NAT**. L
 programarlos.
 
 <details>
-<summary><code>platform/fargate/main.tf</code> · clúster, tarea y roles</summary>
+<summary><code>platform/fargate/main.tf</code> · clúster, tareas y roles</summary>
 
 ```hcl
 resource "aws_security_group" "task" {
@@ -1400,9 +1740,21 @@ resource "aws_cloudwatch_log_group" "task" {
 
 resource "aws_ecs_cluster" "terraform" { name = "terraform" }
 
-# execution: arranca la tarea y escribe logs. task: los permisos con los que despliega.
+# execution arranca las tareas; plan y apply son los permisos con los que corre cada una.
+locals {
+  roles = {
+    execution = "service-role/AmazonECSTaskExecutionRolePolicy"
+    plan      = "ReadOnlyAccess"
+    apply     = "AdministratorAccess" # punto de partida: acotala
+  }
+  commands = {
+    plan  = "plan -lock=false"
+    apply = "apply -auto-approve -lock-timeout=5m"
+  }
+}
+
 resource "aws_iam_role" "ecs" {
-  for_each = toset(["execution", "task"])
+  for_each = local.roles
   name     = "ecs-terraform-${each.key}"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -1416,22 +1768,21 @@ resource "aws_iam_role" "ecs" {
 }
 
 resource "aws_iam_role_policy_attachment" "ecs" {
-  for_each = {
-    execution = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
-    task      = "arn:aws:iam::aws:policy/AdministratorAccess" # punto de partida: acotala
-  }
+  for_each   = local.roles
   role       = aws_iam_role.ecs[each.key].name
-  policy_arn = each.value
+  policy_arn = "arn:aws:iam::aws:policy/${each.value}"
 }
 
+# Dos tareas: terraform-plan y terraform-apply.
 resource "aws_ecs_task_definition" "terraform" {
-  family                   = "terraform"
+  for_each                 = local.commands
+  family                   = "terraform-${each.key}"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
   cpu                      = 1024
   memory                   = 2048
   execution_role_arn       = aws_iam_role.ecs["execution"].arn
-  task_role_arn            = aws_iam_role.ecs["task"].arn
+  task_role_arn            = aws_iam_role.ecs[each.key].arn
 
   container_definitions = jsonencode([{
     name       = "terraform"
@@ -1441,7 +1792,7 @@ resource "aws_ecs_task_definition" "terraform" {
       mkdir /work && cd /work
       wget -qO source.zip "$SOURCE_URL" && unzip -q source.zip
       terraform -chdir="$STACK" init -backend-config="$PWD/accounts/$TF_ENV.s3.tfbackend"
-      terraform -chdir="$STACK" apply -auto-approve -input=false -lock-timeout=5m -var-file="$PWD/accounts/$TF_ENV.tfvars"
+      terraform -chdir="$STACK" ${each.value} -input=false -var-file="$PWD/accounts/$TF_ENV.tfvars"
     SH
     ]
     logConfiguration = {
@@ -1467,11 +1818,12 @@ output "network" {
 
 </details>
 
-En el workflow de B, este script sustituye al paso de CodeBuild en el job `apply`. `NETWORK` es el output `network`; guárdalo como
-variable del environment:
+En `terraform-private.yml`, este script sustituye al paso de CodeBuild en los dos jobs. `NETWORK` es el output `network`; guárdalo como
+variable del repositorio para cada cuenta:
 
 ```bash
 #!/usr/bin/env bash
+# Uso: run.sh plan|apply
 # Variables del job: SOURCE (bucket/clave del zip ya subido), STACK, TF_ENV y NETWORK (output network).
 set -euo pipefail
 
@@ -1480,7 +1832,7 @@ overrides=$(jq -n --arg url "$url" --arg stack "$STACK" --arg env "$TF_ENV" \
   '{containerOverrides: [{name: "terraform", environment: [
      {name: "SOURCE_URL", value: $url}, {name: "STACK", value: $stack}, {name: "TF_ENV", value: $env}]}]}')
 
-task=$(aws ecs run-task --cluster terraform --task-definition terraform --launch-type FARGATE \
+task=$(aws ecs run-task --cluster terraform --task-definition "terraform-$1" --launch-type FARGATE \
   --network-configuration "$NETWORK" --overrides "$overrides" --query 'tasks[0].taskArn' --output text)
 [ "$task" != None ] # no habia capacidad o faltaba un permiso
 
@@ -1490,8 +1842,12 @@ aws logs tail /ecs/terraform --since 2h --log-stream-names "run/terraform/${task
 [ "$(describe 'containers[0].exitCode')" = 0 ]
 ```
 
-Para el `plan` del pull request hace falta otra tarea con rol de solo lectura, y permiso para lanzarla en
-`terraform-plan`.
+Cambian otras dos cosas en ese workflow:
+
+- **El `apply` recalcula el plan después de la aprobación**, porque la imagen no trae AWS CLI para guardar el fichero en S3. Se aprueba el
+  despliegue, no el plan exacto. Sobra el paso `save`, y `apply` sube el código con `git archive`, igual que `plan`, pero a `runs/apply/`.
+- `terraform-plan` necesita permiso para lanzar su tarea: `ecs:RunTask` sobre `terraform-plan`, e `iam:PassRole` sobre
+  `ecs-terraform-plan` y `ecs-terraform-execution`. **Nunca sobre `terraform-apply`**: un pull request podría desplegar.
 
 #### 7.3 Runners en Kubernetes (Actions Runner Controller)
 
@@ -1523,7 +1879,7 @@ helm install eks-dev oci://ghcr.io/actions/actions-runner-controller-charts/gha-
   --set minRunners=0 --set maxRunners=3
 ```
 
-En el workflow, `runs-on: eks-${{ matrix.env }}`: es el nombre de la segunda instalación de Helm. Solo para repos privados.
+En `app.yml`, añade `runner: eks-${{ matrix.env }}` a `with`: es el nombre de la segunda instalación de Helm. Solo para repos privados.
 
 #### 7.4 Run Command sobre una instancia existente
 
@@ -1537,6 +1893,10 @@ graph LR
 Coste cero si la instancia ya existe, sin puertos abiertos y sin registrar runners. Debe tener SSM Agent, Terraform, AWS CLI y
 `unzip`, y un rol con permiso para desplegar y para escribir en CloudWatch Logs. Ese permiso es permanente: es lo peor de esta
 alternativa.
+
+El script va en el job `apply` de una copia de `terraform-private.yml`, después de la aprobación, y antes se sube el código con `git archive`.
+No hay job `plan`. **Quien aprueba no ve un plan**: `terraform-plan` no debe poder enviar comandos a una
+instancia con permisos de despliegue, porque un pull request también podría.
 
 ```bash
 #!/usr/bin/env bash
@@ -1578,7 +1938,7 @@ graph LR
 Es el cambio más pequeño si hoy ya se usa una VPN. Cuesta 73 USD al mes por subred asociada, más 0,05 por hora de conexión.
 Obliga a guardar en GitHub un certificado de larga duración, y los fallos del túnel se confunden con fallos de Terraform.
 
-Pasos que se añaden al workflow de A, antes de `terraform init`:
+Este paso se añade a una copia de `terraform.yml`, en los dos jobs y antes de `terraform init`. Quien la llama necesita `secrets: inherit`:
 
 ```yaml
       - name: Connect VPN
@@ -1636,7 +1996,7 @@ graph LR
 Permisos por IAM y OIDC, sin claves ni puertos de entrada. La instancia cuesta 7,42 USD al mes. Redirige **un host y un puerto por
 túnel**. Con EKS hay que indicar además `tls_server_name` en el provider, porque el certificado no es de `localhost`.
 
-Paso que se añade al workflow de A, antes de `terraform`:
+Este paso se añade a una copia de `terraform.yml`, en los dos jobs y después de las credenciales:
 
 ```yaml
       - name: Open tunnel
@@ -1736,7 +2096,7 @@ az resource create --resource-group ci --name github-runners \
 ```
 
 El valor que devuelve se pega en GitHub, en *Organization settings → Hosted compute networking*. Después se crea un runner group
-con esa red y un larger runner dentro, y su nombre va en `runs-on`.
+con esa red y un larger runner dentro, y su nombre va en `runner`, en el `with` de `app.yml`.
 
 ### Un punto central para todas las cuentas
 
@@ -1825,6 +2185,7 @@ resource "tfe_workspace" "app" {
   name              = "app-dev"
   organization      = "ORG"
   working_directory = "stacks/app"
+  auto_apply        = false # cada apply espera a que alguien lo confirme
   vcs_repo {
     identifier                 = "ORG/REPO"
     github_app_installation_id = "ghain-XXXXXXXXXXXX"
@@ -1852,7 +2213,7 @@ docker run -d --network host --restart unless-stopped \
 ```
 
 Por defecto, Terraform usa el rol de esa máquina, que tendría permisos de despliegue permanentes. Es mejor activar las [credenciales
-dinámicas](https://developer.hashicorp.com/terraform/cloud-docs/dynamic-provider-credentials/aws-configuration) de HCP Terraform, que también funcionan con OIDC. Los stacks van sin bloque `backend`, porque el state lo guarda HCP Terraform, y los valores de `accounts/dev.tfvars` se dan de alta como
+dinámicas](https://developer.hashicorp.com/terraform/cloud-docs/dynamic-provider-credentials/aws-configuration) de HCP Terraform, que también funcionan con OIDC. Cada `apply` espera a que alguien con permiso lo confirme en HCP Terraform (`auto_apply = false`). Los stacks van sin bloque `backend`, porque el state lo guarda HCP Terraform, y los valores de `accounts/dev.tfvars` se dan de alta como
 variables del workspace.
 
 #### 7.10 Service Catalog
@@ -1867,7 +2228,7 @@ graph LR
 
 Sirve si «lanzar desde cada cuenta» significa que **una persona** elige y lanza un producto aprobado. Antes hay que instalar el
 [motor de referencia de AWS](https://github.com/aws-samples/service-catalog-engine-for-terraform-os) en la cuenta central y
-mantenerlo. Demasiado para 5 cuentas.
+mantenerlo. Demasiado para 5 cuentas, y **no tiene un paso de aprobación propio**.
 
 ```hcl
 variable "artifact_url" { type = string } # https://BUCKET.s3.eu-west-1.amazonaws.com/app-1.0.0.tar.gz
@@ -1957,6 +2318,9 @@ module "atlantis" {
     environment = [
       { name = "ATLANTIS_GH_USER", value = "ci-bot" },
       { name = "ATLANTIS_REPO_ALLOWLIST", value = "github.com/ORG/REPO" },
+      { name = "ATLANTIS_REPO_CONFIG_JSON", value = jsonencode({
+        repos = [{ id = "github.com/ORG/REPO", apply_requirements = ["approved", "mergeable"] }]
+      }) },
     ]
     secrets = [
       { name = "ATLANTIS_GH_TOKEN", valueFrom = var.github_token_secret_arn },
@@ -1972,7 +2336,7 @@ module "atlantis" {
 }
 ```
 
-Después, crea el webhook del repositorio hacia `https://atlantis.example.com/events`.
+`apply_requirements` impide `atlantis apply` hasta que el pull request está aprobado. Después, crea el webhook del repositorio hacia `https://atlantis.example.com/events`.
 
 #### 7.12 Account Factory for Terraform (AFT)
 
@@ -1985,7 +2349,8 @@ graph LR
 
 Automatiza el **nacimiento** de las cuentas, no los despliegues posteriores: sustituiría a la capa 0. Exige Control Tower y compensa
 cuando se crean cuentas a menudo. Se aplica desde la cuenta de gestión, con la cuenta dedicada a AFT ya creada, y al terminar hay que
-autorizar en la consola la conexión con GitHub.
+autorizar en la consola la conexión con GitHub. Sus pipelines aplican sin detenerse: la aprobación es la del pull request, así que protege `main`
+en los cuatro repositorios.
 
 ```hcl
 module "aft" {
@@ -2071,7 +2436,7 @@ graph RL
 ```
 
 Nadie entra en la red: es el clúster quien sale a buscar los cambios. Terraform crea el clúster e instala Argo CD, y lo demás se
-despliega con un commit. **Los despliegues privados se reducen a esa instalación inicial**, así que combina bien con B. Si el
+despliega con un commit y una sincronización aprobada por una persona: `argocd app sync app`. **Los despliegues privados se reducen a esa instalación inicial**, así que combina bien con B. Si el
 repositorio es privado, Argo CD necesita además una credencial de lectura.
 
 ```yaml
@@ -2089,8 +2454,7 @@ spec:
   destination:
     server: https://kubernetes.default.svc
     namespace: app
-  syncPolicy:
-    automated: {prune: true, selfHeal: true}
+  syncPolicy: # sin "automated": cada cambio espera a que alguien lo sincronice
     syncOptions: [CreateNamespace=true]
 ```
 
@@ -2103,7 +2467,7 @@ graph LR
 ```
 
 No es un pipeline, y no deja registro en GitHub: es la **vía de emergencia** que conviene tener documentada. También sirve para
-comprobar, antes de construir nada, si la VPC alcanza un destino. El entorno se crea en la consola de CloudShell (*Create VPC
+comprobar, antes de construir nada, si la VPC alcanza un destino. Terraform pide confirmación, pero la da la misma persona. El entorno se crea en la consola de CloudShell (*Create VPC
 environment*), no conserva ficheros y necesita NAT.
 
 ```bash
@@ -2121,21 +2485,24 @@ cd REPO
 
 ```mermaid
 graph TB
-  F1["1 · Clasificar stacks<br/>con y sin red privada"] --> F2["2 · Capa 0 en dev"]
-  F2 --> F3["3 · Un stack con<br/>la opción A"]
-  F3 --> F4["4 · platform.yml y un<br/>stack con la opción B"]
+  F1["1 · Clasificar stacks<br/>con y sin red privada"] --> F0["2 · Decidir dónde<br/>se aprueba"]
+  F0 --> F2["3 · Capa 0 en dev"]
+  F2 --> F3["4 · Un stack con<br/>la opción A"]
+  F3 --> F4["5 · platform.yml y un<br/>stack con la opción B"]
   F4 --> F5{"¿Llega al<br/>recurso?"}
   F5 -->|"no"| F6["Revisar security group,<br/>rutas y DNS"]
   F6 --> F4
-  F5 -->|"sí"| F7["5 · Resto de cuentas<br/>y retirar la VPN"]
+  F5 -->|"sí"| F7["6 · Resto de cuentas<br/>y retirar la VPN"]
 ```
 
 1. **Clasifica los stacks** con el apartado 2.
-2. **Capa 0 solo en dev.** Comprueba antes que las SCP de la organización permiten OIDC, CodeBuild y StackSets.
-3. **Un stack sin red privada.** Valida OIDC, roles y state sin mezclar problemas de red.
-4. **Uno privado.** El primer despliegue de `platform` crea el entorno; a partir de ahí, `plan` ya funciona en los pull
+2. **Decide dónde se aprueba** con la tabla de [3.4](#34-aprobación-obligatoria-en-cada-apply): de eso depende que uses A y B, o D.
+3. **Capa 0 solo en dev.** Comprueba antes que las SCP de la organización permiten OIDC, CodeBuild y StackSets.
+4. **Un stack sin red privada.** Valida OIDC, roles, state y aprobación sin mezclar problemas de red. Prueba también a rechazar: no debe
+   aplicarse nada.
+5. **Uno privado.** El primer despliegue de `platform` crea el entorno; a partir de ahí, `plan` ya funciona en los pull
    requests.
-5. **Las demás cuentas**, y retira el cliente VPN cuando ningún stack lo use.
+6. **Las demás cuentas**, y retira el cliente VPN cuando ningún stack lo use.
 
 **Cuenta nueva:** una línea en `bootstrap/main.tf`, dos ficheros en `accounts/` y una línea en el `matrix` de `platform.yml`. Cuando
 termine ese workflow, añade la cuenta al `matrix` de tus stacks.
@@ -2154,7 +2521,9 @@ ha ejecutado en AWS, Azure ni GitHub**: pruébalo primero en dev.
 1. **¿Alguna VPC es compartida?** Si el propietario de la subred es otra cuenta, no sirven B, C ni D:
    `aws ec2 describe-subnets --query 'Subnets[].[SubnetId,OwnerId]' --output text`.
 2. **¿Algún stack llega a on-premises?** Si es así, hay que saber si la VPC ya tiene ruta.
-3. **¿El repositorio será público o privado, y con qué plan de GitHub?** Decide cómo se aprueba prod.
+3. **¿El repositorio será público o privado, y con qué plan de GitHub?** Es lo primero que hay que saber: decide si la aprobación se hace en
+   GitHub (A y B) o en AWS (D).
+4. **¿Quién aprueba en cada cuenta?** Hacen falta al menos dos personas si nadie puede aprobar lo suyo.
 
 ## Fuentes
 
@@ -2169,7 +2538,9 @@ ha ejecutado en AWS, Azure ni GitHub**: pruébalo primero en dev.
 **OIDC y environments:** [OIDC de GitHub en AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws) ·
 [claims de OIDC](https://docs.github.com/en/actions/reference/security/oidc) ·
 [condiciones de IAM para GitHub](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html) ·
-[environments por plan](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)
+[environments por plan](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) ·
+[revisar despliegues](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/review-deployments) ·
+[aprobación en CodePipeline](https://docs.aws.amazon.com/codepipeline/latest/userguide/approvals.html)
 
 **Servicios de AWS:** [CodeBuild en VPC y sus límites](https://docs.aws.amazon.com/codebuild/latest/userguide/vpc-support.html) ·
 [action aws-codebuild-run-build](https://github.com/aws-actions/aws-codebuild-run-build) ·
