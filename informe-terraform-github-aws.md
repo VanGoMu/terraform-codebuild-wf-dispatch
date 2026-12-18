@@ -447,6 +447,28 @@ graph TB
 | Privado con Enterprise | sí | A, B, C o E con environments |
 | Privado con Free, Pro o Team | **no** | [opción D](#d-codepipeline-con-codebuild) para todos los stacks, también los que no necesitan red privada; o [HCP Terraform](#79-hcp-terraform-con-agentes) si ya lo usas |
 
+#### B o C con un repo privado con Enterprise
+
+Enterprise no inclina la balanza: la aprobación obligatoria funciona igual en las dos, con el mismo `environment` en el job `apply`. Lo
+que sigue distinguiéndolas:
+
+| | B · GitHub lanza CodeBuild | C · CodeBuild como runner |
+|---|---|---|
+| Workflows | más complejos: empaqueta el código, lo sube a S3 y lanza el build | los de la opción A; solo cambia `runs-on` |
+| Qué corre en la VPC | solo el buildspec fijo de los dos proyectos | cualquier step de cualquier job que pida la etiqueta, también de una rama de PR |
+| Integración entre AWS y GitHub | ninguna: GitHub llama a AWS con OIDC | conexión de CodeConnections, GitHub App y webhook |
+| Logs | los copia la action desde CodeBuild | nativos en el job |
+| Minutos de GitHub | el job espera mientras corre el build y los consume | no consume: el job corre en CodeBuild |
+| Riesgo de precio | ninguno | el cargo aplazado a los runners self-hosted ([apartado 5](#5-costes)) |
+
+- **Si en la VPC solo se ejecuta Terraform, B.** Hay menos superficie: ni GitHub App instalada ni webhook, y un PR no puede meter steps
+  propios dentro de la VPC.
+- **Si en la VPC hacen falta más cosas, C.** Tests de integración, `kubectl`, migraciones o varios steps encadenados se escriben como
+  workflows normales; en B habría que meterlos en buildspecs.
+- **La ventaja de B es menor de lo que parece.** En B, el plan de un PR también ejecuta en la VPC el código Terraform del PR, y Terraform
+  puede lanzar comandos, por ejemplo con el data source `external`. En C basta con editar el workflow; en B hay que esconderlo en el
+  Terraform. En las dos, limita quién puede abrir PRs que se planifican dentro de la VPC.
+
 Lanzar el `apply` a mano con `workflow_dispatch` no sustituye a la aprobación: lo puede hacer cualquiera con permiso de escritura, y AWS no
 distingue quién lo revisó.
 
@@ -942,6 +964,8 @@ sequenceDiagram
 - **A favor:** las *actions* funcionan igual, y cada job estrena máquina.
 - **En contra:** solo para repos privados, porque el pull request de un desconocido podría ejecutar código en tu VPC. Y si el
   proyecto no existe, el job **se queda en cola sin error claro**.
+- **Frente a B:** con un repo privado con Enterprise, las dos aprueban igual. Cuándo conviene cada una está en
+  [B o C con un repo privado con Enterprise](#b-o-c-con-un-repo-privado-con-enterprise).
 
 Primero, la conexión. Nace en estado `PENDING` y alguien la autoriza en la consola (*Developer Tools → Connections*),
 instalando la GitHub App:
